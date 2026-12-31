@@ -1,0 +1,17 @@
+[project]
+name = "ppt-video-transcoder-gui"
+version = "0.6.0"
+description = "A uv-managed GUI/CLI video transcoder for PowerPoint-friendly MP4 output."
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "imageio-ffmpeg>=0.5.1",
+]
+
+[project.scripts]
+ppt-transcode = "ppt_video_transcoder_gui.cli:main"
+ppt-transcode-gui = "ppt_video_transcoder_gui.gui:main"
+
+[build-system]
+requires = ["uv_build>=0.9.0,<0.10.0"]
+build-backend = "uv_build"

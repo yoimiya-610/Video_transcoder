@@ -1,0 +1,24 @@
+# 仅跟踪发布所需的文件。默认忽略本机配置、数据库、媒体、日志和临时目录。
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/QUICK_START_WINDOWS.txt
+!/pyproject.toml
+!/uv.lock
+!/run_gui.bat
+!/run_cli.bat
+
+!/src/
+!/src/ppt_video_transcoder_gui/
+!/src/ppt_video_transcoder_gui/*.py
+!/tests/
+!/tests/*.py
+
+# 媒体目录仅保留空占位文件。
+!/input/
+!/input/.gitkeep
+!/output/
+!/output/.gitkeep
+!/processed/
+!/processed/.gitkeep
