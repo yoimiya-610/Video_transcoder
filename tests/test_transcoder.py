@@ -39,6 +39,21 @@ def make_clip(dst: Path, seconds: float = 1) -> None:
     )
 
 
+def damage_middle_frame(path: Path) -> None:
+    """Corrupt a non-keyframe in make_clip's single-track MP4, keeping its sample table intact."""
+    data = bytearray(path.read_bytes())
+    pos = data.index(b"mdat") + 4
+    slices = []
+    while pos + 4 < len(data):
+        size = int.from_bytes(data[pos:pos + 4], "big")
+        if data[pos + 4] & 31 == 1:
+            slices.append(pos)
+        pos += 4 + size
+    pos = slices[len(slices) // 2]
+    data[pos:pos + 4] = bytes(4)
+    path.write_bytes(data)
+
+
 class IsolatedBatch(unittest.TestCase):
     def setUp(self) -> None:
         self.root = PROJECT / f".transcode-test-{uuid4().hex}"

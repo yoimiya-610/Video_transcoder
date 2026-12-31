@@ -1,6 +1,6 @@
 [project]
 name = "ppt-video-transcoder-gui"
-version = "0.6.0"
+version = "0.6.1"
 description = "A uv-managed GUI/CLI video transcoder for PowerPoint-friendly MP4 output."
 readme = "README.md"
 requires-python = ">=3.13,<3.14"

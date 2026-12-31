@@ -396,11 +396,15 @@ class VideoTranscoderGUI(tk.Tk):
         self._update_retry_button()
         if self.active_config and self.active_config.dry_run and self.scanned and not self.retrying:
             try:
-                config = resolve_duration(self.make_config(), self.scanned.values())
+                config = self.make_config()
+                # Muting can make a previously rejected audio track irrelevant.
+                if config.mute == self.active_config.mute or len(self.scanned) == len(self.rows):
+                    config = resolve_duration(config, self.scanned.values(), require_checked=True)
             except ValueError:
                 return
-            if adaptive and config.target_frames:
-                self.computed_duration_var.set(f"{config.target_frames / config.fps:.6g}")
+            if adaptive:
+                target = f"{config.target_frames / config.fps:.6g}" if config.target_frames else "待扫描"
+                self.computed_duration_var.set(target)
             for source, video in self.scanned.items():
                 self._show_timing(self.rows[source], video, config)
 
@@ -582,6 +586,7 @@ class VideoTranscoderGUI(tk.Tk):
                     should_cancel=self.cancel_event.is_set,
                     on_progress=self.log_queue.put,
                     scanned=cached,
+                    preview_both_targets=config.dry_run and not retry,
                 )
                 finished = BatchFinished(run.results, retries=run.retries, warning=run.warning)
             except Exception as exc:
@@ -625,21 +630,23 @@ class VideoTranscoderGUI(tk.Tk):
         if event.video and event.video != self.scanned.get(path):
             self.scanned[path] = event.video
             self._show_timing(row, event.video, config)
-        if state == JobState.FAILED and event.video is None:
+        analyzing = state in (JobState.ANALYZING, JobState.VALIDATING)
+        if event.video is None and (state == JobState.FAILED or (analyzing and event.detail)):
+            self.scanned.pop(path, None)
             for column in ("source", "target", "speed"):
                 self.table.set(row, column, "—")
-        if state == JobState.ANALYZING:
+        if analyzing:
             if event.detail:
                 self.table.item(row, tags=(JobState.FAILED.value,))
-                self.table.set(row, "state", "读取失败")
+                self.table.set(row, "state", "原片校验失败" if state == JobState.VALIDATING else "读取失败")
                 self.table.set(row, "detail", event.detail)
             else:
                 self.table.set(row, "state", "已读取" if event.video else state.value)
             self.table.see(row)
-            self.current_label.set("分析时长")
+            self.current_label.set(state.value)
             self.current_progress["value"] = event.fraction * 100
             if not self.cancel_event.is_set():
-                self.status_var.set(f"分析时长 · {path.name}")
+                self.status_var.set(f"{state.value} · {path.name}")
             return
         if event.encoder and not self.scan_only:
             self.table.set(row, "encoder", event.encoder.upper())
@@ -680,10 +687,11 @@ class VideoTranscoderGUI(tk.Tk):
         self._update_tab_layout()
         self.eta_var.set("")
         cancelled = self.cancel_event.is_set() and (not self.rows or self.completed < len(self.rows))
-        if event.error or cancelled:
+        if event.error or cancelled or any(result.disk_full for result in event.results):
             for row in self.rows.values():
                 if self.table.set(row, "state") in (
-                    JobState.WAITING, JobState.ANALYZING, "已读取", JobState.READING, JobState.ENCODING, JobState.CHECKING
+                    JobState.WAITING, JobState.ANALYZING, JobState.VALIDATING, "已读取",
+                    JobState.READING, JobState.ENCODING, JobState.CHECKING,
                 ):
                     self.table.set(row, "state", "未处理")
         if event.error:

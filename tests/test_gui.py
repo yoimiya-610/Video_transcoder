@@ -4,10 +4,11 @@ import os
 import sys
 import time
 import unittest
+from errno import ENOSPC
 from unittest.mock import patch
 
 from ppt_video_transcoder_gui import core, gui
-from tests.test_transcoder import IsolatedBatch, make_clip
+from tests.test_transcoder import IsolatedBatch, damage_middle_frame, make_clip
 
 
 @unittest.skipIf(sys.platform.startswith("linux") and not os.environ.get("DISPLAY"), "Tk needs a display")
@@ -87,6 +88,61 @@ class GuiTests(IsolatedBatch):
         self.assertTrue(self.clip.is_file())
         self.assertFalse(any(self.output.iterdir()))
         self.assertFalse(any(self.processed.iterdir()))
+
+    def test_preview_discards_broken_duration_and_reuses_valid_checks(self) -> None:
+        good = self.input / "long.mp4"
+        bad = self.input / "damaged.mp4"
+        make_clip(good, 2)
+        make_clip(bad, 4)
+        damage_middle_frame(bad)
+        app = self.create_app()
+        try:
+            app.input_dir_var.set(str(self.input))
+            app.output_dir_var.set(str(self.output))
+            app.encoder_var.set("cpu")
+            app.auto_speed_var.set(True)
+            app.target_mode_var.set("longest")
+            app.scan_files()
+            self.wait_until_idle(app)
+            self.assertNotIn(bad, app.scanned)
+            self.assertEqual(app.table.set(app.rows[bad], "state"), "失败")
+            self.assertEqual(app.computed_duration_var.get(), "2")
+            app.target_mode_var.set("shortest")
+            self.assertEqual(app.computed_duration_var.get(), "1")
+            app.target_mode_var.set("longest")
+            self.assertEqual(app.computed_duration_var.get(), "2")
+            self.assertEqual(app.table.set(app.rows[bad], "target"), "—")
+            app.mute_var.set(True)
+            self.assertEqual(app.computed_duration_var.get(), "待扫描")
+            app.mute_var.set(False)
+            self.assertEqual(app.computed_duration_var.get(), "2")
+            self.assertFalse(app.history.path.exists())
+            bad.unlink()
+            with patch.object(core, "verify_decoding", wraps=core.verify_decoding) as verify:
+                app.start_transcode()
+                self.wait_until_idle(app)
+                verify.assert_not_called()
+            self.assertEqual(len(list(self.output.glob("*.mp4"))), 2)
+        finally:
+            app.close()
+
+    def test_disk_full_leaves_remaining_rows_unprocessed(self) -> None:
+        make_clip(self.input / "another.mp4")
+        app = self.create_app()
+        try:
+            app.input_dir_var.set(str(self.input))
+            app.output_dir_var.set(str(self.output))
+            app.encoder_var.set("cpu")
+            with patch.object(core, "_encode", side_effect=OSError(ENOSPC, "full")) as encode:
+                app.start_transcode()
+                self.wait_until_idle(app)
+            encode.assert_called_once()
+            self.assertIn("磁盘空间不足", app.status_var.get())
+            self.assertEqual([app.table.set(row, "state") for row in app.rows.values()], ["失败", "未处理"])
+            self.assertEqual(len(list(self.input.iterdir())), 2)
+            self.assertFalse(any(self.output.iterdir()))
+        finally:
+            app.close()
 
     def test_dynamic_modes_and_history_retry_after_restart(self) -> None:
         make_clip(self.input / "long.mp4", 3)

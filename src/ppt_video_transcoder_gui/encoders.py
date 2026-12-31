@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from enum import IntEnum
 from time import monotonic
 from typing import Callable
 
@@ -17,6 +18,43 @@ CODECS = {"nvenc": "h264_nvenc", "qsv": "h264_qsv", "amf": "h264_amf", "cpu": "l
 PRESETS = [
     "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow",
 ]
+
+
+class FailureKind(IntEnum):
+    """Highest priority cause wins when FFmpeg emits several errors for one failure."""
+    UNKNOWN = 0
+    HARDWARE = 1
+    INPUT_OR_OUTPUT = 2
+    DISK_FULL = 3
+
+
+def failure_kind(message: str) -> FailureKind:
+    line = message.lower()
+    if any(marker in line for marker in ("no space left on device", "disk full", "disk is full", "磁盘空间不足")):
+        return FailureKind.DISK_FULL
+    # A bad input can also make the downstream encoder fail to open before EOF.
+    if any(marker in line for marker in (
+        "[dec:", "[vist#", "[aist#", "[in#", "[aac @", "decoder", "decoding error",
+        "invalid nal", "invalid data found", "corrupt", "error opening input", "error opening output",
+        "no such file", "permission denied", "access is denied", "read-only file system", "input/output error",
+        "error writing", "error muxing", "error reinitializing filters", "no such filter", "error applying option",
+    )):
+        return FailureKind.INPUT_OR_OUTPUT
+    # Only a hardware codec's own error or a specific device/session error merits a retry.
+    # Generic [vost#.../h264_nvenc] and [out#...] shutdown messages are inconclusive.
+    if "error while opening encoder" in line and any(
+        codec in line for name, codec in CODECS.items() if name != "cpu"
+    ):
+        return FailureKind.HARDWARE
+    if any(marker in line for marker in (
+        "[h264_nvenc @", "[h264_qsv @", "[h264_amf @",
+        "initializeencoder failed", "openencodesessionex failed", "no nvenc capable devices",
+        "cannot load nvcuda", "cannot load nvencodeapi", "required nvenc api version",
+        "error creating a mfx session", "error initializing an mfx session", "amf failed to initialise",
+        "gpu session failed",
+    )):
+        return FailureKind.HARDWARE
+    return FailureKind.UNKNOWN
 
 
 def pixel_format(encoder: str) -> str:

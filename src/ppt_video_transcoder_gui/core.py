@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
-from errno import EXDEV
+from errno import ENOSPC, EXDEV
 from itertools import count
 from math import isfinite
 from pathlib import Path
@@ -17,8 +17,10 @@ from uuid import uuid4
 
 import imageio_ffmpeg
 
-from .encoders import ENCODERS, PRESETS, encoder_options, pixel_format, select_encoder
-from .media import CancelCheck, VideoInfo, check_cancel, probe_video, run_subprocess_streaming
+from .encoders import ENCODERS, PRESETS, FailureKind, encoder_options, failure_kind, pixel_format, select_encoder
+from .media import (
+    CancelCheck, VideoInfo, check_cancel, is_ffmpeg_error, probe_video, run_subprocess_streaming, verify_decoding,
+)
 
 
 VIDEO_EXTENSIONS = {
@@ -76,12 +78,18 @@ class TranscodeResult:
     source_duration: float | None = None
     output_duration: float | None = None
     speed: float | None = None
+    disk_full: bool = False
 
 
 @dataclass(frozen=True)
 class ScannedVideo:
     info: VideoInfo
     signature: tuple[int, int, int, int]
+    video_checked: bool = False
+    audio_checked: bool = False
+
+    def checked_for(self, mute: bool) -> bool:
+        return self.video_checked and (mute or self.audio_checked)
 
 
 @dataclass(frozen=True)
@@ -94,6 +102,7 @@ class Timing:
 class JobState(StrEnum):
     WAITING = "等待中"
     ANALYZING = "分析时长"
+    VALIDATING = "校验原片"
     READING = "读取中"
     ENCODING = "转码中"
     CHECKING = "校验中"
@@ -151,15 +160,17 @@ def validate_config(config: TranscodeConfig) -> None:
             raise ValueError(f"{label}超过了编码器支持的帧数范围。")
 
 
-def resolve_duration(config: TranscodeConfig, videos: Iterable[ScannedVideo]) -> TranscodeConfig:
+def resolve_duration(
+    config: TranscodeConfig, videos: Iterable[ScannedVideo], *, require_checked: bool = False,
+) -> TranscodeConfig:
     """Resolve a batch-wide choice once, before any successful source is moved."""
     if config.target_mode == "fixed":
         return config
     choose = max if config.target_mode == "longest" else min
-    target = choose((video.info.duration for video in videos), default=None)
-    if target is None:
+    candidate = choose(videos, key=lambda video: video.info.duration, default=None)
+    if candidate is None or (require_checked and not candidate.checked_for(config.mute)):
         return config
-    resolved = replace(config, target_mode="fixed", target_duration=target)
+    resolved = replace(config, target_mode="fixed", target_duration=candidate.info.duration)
     validate_config(resolved)
     return resolved
 
@@ -253,6 +264,27 @@ def _scan_video(ffmpeg: str, source: Path, cached: ScannedVideo | None, should_c
     return video
 
 
+def _verify_candidate(
+    ffmpeg: str, src: Path, video: ScannedVideo, mute: bool,
+    should_cancel: CancelCheck, on_progress: ProgressCallback | None,
+) -> ScannedVideo:
+    def progress(fraction: float) -> None:
+        if on_progress:
+            on_progress(JobUpdate(src, JobState.VALIDATING, fraction))
+
+    check_cancel(should_cancel)
+    _check_source(src, video)
+    if not video.checked_for(mute):
+        progress(0.0)
+        verify_decoding(ffmpeg, src, mute=mute, duration=video.info.duration,
+                        should_cancel=should_cancel, progress=progress)
+        _check_source(src, video)
+        video = replace(video, video_checked=True, audio_checked=not mute)
+        if on_progress:
+            on_progress(JobUpdate(src, JobState.VALIDATING, 1.0, video=video))
+    return video
+
+
 @contextmanager
 def _claim_source(source: Path, video: ScannedVideo) -> Iterator[None]:
     # Windows can accept two overlapping renames of the same file handle.
@@ -282,7 +314,7 @@ def _claim_source(source: Path, video: ScannedVideo) -> Iterator[None]:
 def _check_writable(folder: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     if not shutil.disk_usage(folder).free:
-        raise OSError(f"磁盘空间不足：{folder}")
+        raise OSError(ENOSPC, "磁盘空间不足", str(folder))
     check = folder / f".write-test-{uuid4().hex}"
     with check.open("xb"):
         pass
@@ -494,23 +526,31 @@ def _encode(
     progress: Callable[[float], None],
 ) -> int:
     error = ""
+    cause = FailureKind.UNKNOWN
+    reported_error = False
     written = 0
 
     def receive(line: str) -> None:
-        nonlocal error, written
+        nonlocal error, cause, reported_error, written
         key, separator, value = line.partition("=")
         if key == "frame" and value.strip().isdigit():
             written = int(value)
             progress(min(0.99, written / timing.frames))
         elif not separator or " " in key or key.startswith("["):
             log(line)
-            if not error and any(tag in line for tag in ("[error]", "[fatal]", "[panic]")):
-                error = line.strip()
+            reported_error |= is_ffmpeg_error(line)
+            kind = failure_kind(line)
+            if not error or kind > cause:
+                error, cause = line.strip(), kind
 
     code = run_subprocess_streaming(command, receive, should_cancel)
+    check_cancel(should_cancel)
     if code == 130:
         raise CancelledError
-    if code or error:
+    if code or reported_error:
+        # Windows may report FFmpeg's negative AVERROR as an unsigned exit code.
+        if cause == FailureKind.DISK_FULL or code in (-ENOSPC, 2**32 - ENOSPC):
+            raise OSError(ENOSPC, "磁盘空间不足")
         raise ValueError(error or f"FFmpeg 转码失败，返回码 {code}。")
     return written
 
@@ -562,11 +602,11 @@ def transcode_one(
                                   used_encoder, config.target_duration))
 
     def result(ok: bool, message: str, *, cancelled: bool = False, archived: Path | None = None,
-               output_duration: float | None = None) -> TranscodeResult:
+               output_duration: float | None = None, disk_full: bool = False) -> TranscodeResult:
         return TranscodeResult(
             src, dst, ok, message=message, cancelled=cancelled, archived=archived,
             encoder=used_encoder, source_duration=video.info.duration if video else None,
-            output_duration=output_duration, speed=timing.speed if timing else None,
+            output_duration=output_duration, speed=timing.speed if timing else None, disk_full=disk_full,
         )
 
     log(f"[INPUT] {src}")
@@ -586,7 +626,9 @@ def transcode_one(
             video = scanned
         else:
             video = _scan_video(ffmpeg, src, scanned, should_cancel)
-        config = resolve_duration(config, [video])
+        if config.target_mode != "fixed":
+            video = _verify_candidate(ffmpeg, src, video, config.mute, should_cancel, on_progress)
+            config = resolve_duration(config, [video])
         if config.encoder == "auto":
             config = replace(config, encoder=select_encoder(ffmpeg, "auto", log, should_cancel))
         timing = timing_for(config, video.info.duration)
@@ -632,16 +674,16 @@ def transcode_one(
                 report(JobState.ENCODING)
                 try:
                     written = _encode(command, timing, log, should_cancel, lambda value: report(JobState.ENCODING, value))
-                    check_cancel(should_cancel)
-                    report(JobState.CHECKING, 0.99)
-                    output_info = _verify_output(ffmpeg, staged, attempt, timing, written, should_cancel)
                     break
                 except ValueError as exc:
-                    if used_encoder == "cpu":
+                    if used_encoder == "cpu" or failure_kind(str(exc)) != FailureKind.HARDWARE:
                         raise
                     check_cancel(should_cancel)
                     staged.unlink(missing_ok=True)
                     log(f"[GPU] {ENCODERS[used_encoder]} 失败，仅此文件改用 CPU 重试。原因：{exc}")
+            check_cancel(should_cancel)
+            report(JobState.CHECKING, 0.99)
+            output_info = _verify_output(ffmpeg, staged, attempt, timing, written, should_cancel)
             check_cancel(should_cancel)
             _check_source(src, video)
             archived = None
@@ -662,10 +704,15 @@ def transcode_one(
         report(JobState.CANCELLED)
         return result(False, message, cancelled=True)
     except (OSError, ValueError) as exc:
-        message = f"[FAIL] {src}，{exc}"
+        disk_full = any(
+            isinstance(error, OSError) and (error.errno == ENOSPC or getattr(error, "winerror", None) in (39, 112))
+            for error in (exc, exc.__cause__)
+        )
+        detail = f"磁盘空间不足，{exc}" if disk_full and "磁盘空间不足" not in str(exc) else str(exc)
+        message = f"[FAIL] {src}，{detail}"
         log(message)
-        report(JobState.FAILED, detail=str(exc))
-        return result(False, message)
+        report(JobState.FAILED, detail=detail)
+        return result(False, message, disk_full=disk_full)
 
 
 def batch_summary(results: list[TranscodeResult], dry_run: bool, cancelled: bool = False) -> str:
@@ -675,7 +722,9 @@ def batch_summary(results: list[TranscodeResult], dry_run: bool, cancelled: bool
     skipped = sum(result.skipped for result in results)
     completed = sum(result.ok and not result.skipped for result in results)
     action = "预览" if dry_run else "转码"
-    if cancelled or any(result.cancelled for result in results):
+    if any(result.disk_full for result in results):
+        status = "磁盘空间不足，批次已停止"
+    elif cancelled or any(result.cancelled for result in results):
         status = "已取消"
     elif failed:
         status = "部分失败" if completed or skipped else "全部失败"
@@ -702,6 +751,45 @@ def _retry_source(config: TranscodeConfig, source: Path, excluded: tuple[Path, .
     return config.input_dir / resolved.relative_to(root)
 
 
+def _analyze_batch(
+    ffmpeg: str, files: list[Path], config: TranscodeConfig, scanned: Mapping[Path, ScannedVideo] | None,
+    should_cancel: CancelCheck, on_progress: ProgressCallback | None, log: Callable[[str], None],
+    *, preview_both_targets: bool,
+) -> tuple[dict[Path, ScannedVideo], dict[Path, str]]:
+    videos: dict[Path, ScannedVideo] = {}
+    errors: dict[Path, str] = {}
+    for index, src in enumerate(files, 1):
+        check_cancel(should_cancel)
+        if on_progress:
+            on_progress(JobUpdate(src, JobState.ANALYZING, (index - 1) / len(files)))
+        try:
+            videos[src] = _scan_video(ffmpeg, src, scanned.get(src) if scanned else None, should_cancel)
+        except (ValueError, OSError) as exc:
+            errors[src] = str(exc)
+        if on_progress:
+            on_progress(JobUpdate(src, JobState.ANALYZING, index / len(files),
+                                  video=videos.get(src), detail=errors.get(src, "")))
+
+    # Only the GUI preview needs both extremes for instant mode switching.
+    modes = ("longest", "shortest") if config.dry_run and preview_both_targets else (config.target_mode,)
+    for mode in modes:
+        ordered = sorted(videos, key=lambda path: videos[path].info.duration, reverse=mode == "longest")
+        for src in ordered:
+            check_cancel(should_cancel)
+            if not videos[src].checked_for(config.mute):
+                log(f"[CHECK] {TARGET_MODES[mode]} · 校验候选原片 {src.name}")
+            try:
+                videos[src] = _verify_candidate(ffmpeg, src, videos[src], config.mute, should_cancel, on_progress)
+                break
+            except (ValueError, OSError) as exc:
+                del videos[src]
+                errors[src] = str(exc)
+                if on_progress:
+                    on_progress(JobUpdate(src, JobState.VALIDATING, 1.0, detail=errors[src]))
+    check_cancel(should_cancel)
+    return videos, errors
+
+
 def transcode_batch(
     config: TranscodeConfig,
     log: Callable[[str], None] | None = None,
@@ -712,6 +800,7 @@ def transcode_batch(
     only_source: Path | None = None,
     on_plan: Callable[[TranscodeConfig, int], None] | None = None,
     on_result: Callable[[TranscodeResult], None] | None = None,
+    preview_both_targets: bool = False,
 ) -> list[TranscodeResult]:
     validate_config(config)
     validate_folders(config)
@@ -743,28 +832,20 @@ def transcode_batch(
             on_progress(JobUpdate(src, JobState.WAITING, video=scanned.get(src) if scanned else None))
 
     adaptive = config.target_mode != "fixed"
-    videos: dict[Path, ScannedVideo] = {}
     errors: dict[Path, str] = {}
     if adaptive:
-        for index, src in enumerate(files, 1):
-            try:
-                check_cancel(should_cancel)
-                if on_progress:
-                    on_progress(JobUpdate(src, JobState.ANALYZING, (index - 1) / len(files)))
-                videos[src] = _scan_video(ffmpeg, src, scanned.get(src) if scanned else None, should_cancel)
-                if on_progress:
-                    on_progress(JobUpdate(src, JobState.ANALYZING, index / len(files), video=videos[src]))
-            except CancelledError:
-                if on_plan:
-                    on_plan(config, len(files))
-                log("已取消时长分析。")
-                return []
-            except (ValueError, OSError) as exc:
-                errors[src] = str(exc)
-                if on_progress:
-                    on_progress(JobUpdate(src, JobState.ANALYZING, index / len(files), detail=errors[src]))
+        try:
+            videos, errors = _analyze_batch(
+                ffmpeg, files, config, scanned, should_cancel, on_progress, log,
+                preview_both_targets=preview_both_targets,
+            )
+        except CancelledError:
+            if on_plan:
+                on_plan(config, len(files))
+            log("已取消时长分析。")
+            return []
         mode = TARGET_MODES[config.target_mode]
-        config = resolve_duration(config, videos.values())
+        config = resolve_duration(config, videos.values(), require_checked=True)
         if config.target_frames is not None:
             log(f"[TARGET] {mode} · {len(videos)} 个可读视频 · "
                 f"{config.target_frames / config.fps:.6g} 秒，{config.target_frames} 帧")
@@ -801,7 +882,7 @@ def transcode_batch(
         results.append(result)
         if on_result:
             on_result(result)
-        if result.cancelled:
+        if result.cancelled or result.disk_full:
             break
 
     log(batch_summary(results, config.dry_run, cancelled=len(results) < len(files)))

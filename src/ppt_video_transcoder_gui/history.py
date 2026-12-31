@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     message TEXT NOT NULL, encoder TEXT NOT NULL, source_duration REAL, output_duration REAL, speed REAL
 );
 CREATE INDEX IF NOT EXISTS tasks_by_batch ON tasks(batch_id);
-CREATE INDEX IF NOT EXISTS tasks_by_source ON tasks(source, state);
+CREATE INDEX IF NOT EXISTS batches_by_retry ON batches(retry_of) WHERE retry_of IS NOT NULL;
 """
 
 
@@ -170,13 +170,25 @@ class History:
         if task_id is None and batch_id is None:
             raise ValueError("请指定批次或任务编号。")
         field_name = "id" if task_id is not None else "batch_id"
+        # Walk explicit retry links in both directions. Retrying a failed retry or
+        # its original task repairs the same chain. UNION also breaks any cycles.
         rows = self._read(
-            f"""SELECT t.*, EXISTS (
-                    SELECT 1 FROM tasks newer WHERE newer.source = t.source
-                    AND newer.state = ? AND newer.id > t.id
-                ) AS resolved
-                FROM tasks t WHERE t.{field_name} = ? ORDER BY t.id""",
-            (JobState.COMPLETE.value, task_id if task_id is not None else batch_id),
+            f"""WITH RECURSIVE selected AS (
+                    SELECT * FROM tasks WHERE {field_name} = ?
+                ), related(origin, member) AS (
+                    SELECT id, id FROM selected WHERE state = ?
+                    UNION
+                    SELECT r.origin, b.retry_of FROM related r
+                    JOIN tasks t ON t.id = r.member JOIN batches b ON b.id = t.batch_id
+                    WHERE b.retry_of IS NOT NULL
+                    UNION
+                    SELECT r.origin, t.id FROM related r
+                    JOIN batches b ON b.retry_of = r.member JOIN tasks t ON t.batch_id = b.id
+                )
+                SELECT s.*, s.id IN (
+                    SELECT r.origin FROM related r JOIN tasks t ON t.id = r.member WHERE t.state = ?
+                ) AS resolved FROM selected s ORDER BY s.id""",
+            (task_id if task_id is not None else batch_id, JobState.FAILED.value, JobState.COMPLETE.value),
         )
         tasks = []
         for row in rows:
@@ -213,6 +225,7 @@ class History:
         should_cancel: CancelCheck = None,
         on_progress: ProgressCallback | None = None,
         scanned: Mapping[Path, ScannedVideo] | None = None,
+        preview_both_targets: bool = False,
     ) -> Run:
         retry = request if isinstance(request, Retry) else None
         config = request.config if isinstance(request, Retry) else request
@@ -270,6 +283,7 @@ class History:
             run.results = transcode_batch(
                 config, log=log, should_cancel=should_cancel, on_progress=on_progress, scanned=scanned,
                 only_source=retry.source if retry else None, on_plan=plan, on_result=record,
+                preview_both_targets=preview_both_targets,
             )
             summary = batch_summary(run.results, config.dry_run, cancelled=len(run.results) < total)
         except KeyboardInterrupt:

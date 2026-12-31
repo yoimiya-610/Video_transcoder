@@ -102,7 +102,7 @@ def show_history(history: History, batch_id: int) -> int:
         if batch_id:
             print(f"输入 {batch.config.input_dir}  ·  输出 {batch.config.output_dir}  ·  {batch.config.fps} FPS")
             for task in history.tasks(batch.id):
-                state = "失败（后来已成功）" if task.resolved else task.state.value
+                state = "失败（已补转）" if task.resolved else task.state.value
                 print(f"  #{task.id}  {state}  {ENCODERS.get(task.encoder, '—')}  {task.source}")
                 print(f"    {task.message}")
                 if task.archived:

@@ -27,6 +27,10 @@ def check_cancel(should_cancel: CancelCheck) -> None:
         raise CancelledError
 
 
+def is_ffmpeg_error(line: str) -> bool:
+    return any(tag in line for tag in ("[error]", "[fatal]", "[panic]"))
+
+
 def _stop(process: subprocess.Popen) -> None:
     if process.poll() is None:
         process.terminate()
@@ -81,6 +85,38 @@ def run_subprocess_streaming(
                 watcher.join()
             _stop(process)
         return 130 if cancelled.is_set() else code
+
+
+def verify_decoding(
+    ffmpeg: str, src: Path, *, mute: bool, duration: float,
+    should_cancel: CancelCheck, progress: Callable[[float], None],
+) -> None:
+    """Decode the streams used by the job. Packet counts alone miss damaged frames."""
+    command = [
+        ffmpeg, "-hide_banner", "-nostdin", "-v", "level+error", "-xerror",
+        "-abort_on", "empty_output_stream", "-nostats", "-progress", "pipe:1",
+        "-i", str(src), "-map", "0:V:0",
+    ]
+    command.extend(["-an"] if mute else ["-map", "0:a?"])
+    command.extend(["-fps_mode", "passthrough", "-f", "null", "-"])
+    error = ""
+
+    def receive(line: str) -> None:
+        nonlocal error
+        if line.startswith("out_time_us="):
+            value = line.partition("=")[2].strip()
+            if value.isdigit():
+                progress(min(0.99, int(value) / 1_000_000 / duration))
+        elif not error and is_ffmpeg_error(line):
+            error = line.strip()
+
+    code = run_subprocess_streaming(command, receive, should_cancel)
+    check_cancel(should_cancel)
+    if code == 130:
+        raise CancelledError
+    if code or error:
+        reason = error or f"FFmpeg 返回码 {code}。"
+        raise ValueError(f"原片解码失败，已排除该时长。{reason}")
 
 
 def _read_metadata(probe: str, src: Path, should_cancel: CancelCheck) -> VideoInfo | None:
